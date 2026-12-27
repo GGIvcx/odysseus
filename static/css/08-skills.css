@@ -463,18 +463,10 @@
   flex: 0 0 auto;
   min-height: 0;
 }
-/* The completed-task filters are a compact toolbar, not a flexible panel.
-   Without this override the shared chip frame grows into the available
-   height of the card, which is especially visible the first time the mobile
-   view switches to Completed. */
-.tasks-completed-card > .doclib-chip-scroll-frame:has(> #tasks-completed-status-chips) {
-  flex: 0 0 auto;
-  min-height: 0;
-}
-/* The active Tasks filter row is also a compact toolbar.  Keep its wrapper
-   content-sized so changing a filter cannot make the mobile panel grow a
-   large empty gap between the chips and the task cards. */
-.admin-card > .doclib-chip-scroll-frame:has(> #tasks-filter-chips) {
+/* Every Tasks filter row (Tasks, Activity, Completed) is a compact toolbar in
+   a column layout. Keep the wrapper content-sized; the default flex growth
+   otherwise fills the card and squeezes the list below it to nothing. */
+.doclib-chip-scroll-frame:has(> .tasks-activity-filters) {
   flex: 0 0 auto;
   min-height: 0;
 }
