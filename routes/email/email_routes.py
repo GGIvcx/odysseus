@@ -13,8 +13,10 @@ handlers need. The split is mechanical — no behavior change.
 """
 
 import asyncio
+import base64
 import os
 import sqlite3 as _sql3
+import threading
 import time
 import email as email_mod
 import email.header
@@ -892,6 +894,195 @@ def _parse_email_list_record(meta_b: bytes, raw_header: bytes | None) -> dict | 
     except Exception as e:
         logger.warning(f"Error parsing email index entry: {e}")
         return None
+
+
+# ── Local patch: Proton labels (IMAP `Labels/<name>` folders), read-only ──
+# Kept apart from `email_tags` on purpose: the poller treats any row there as
+# "already AI-tagged".
+_LABEL_ROOT = "Labels/"
+_LABEL_TTL = 300  # seconds between sync attempts per account
+_LABEL_MID_QUERY = "(BODY.PEEK[HEADER.FIELDS (MESSAGE-ID)])"
+_LABEL_LOCK = threading.Lock()
+_LABEL_BUSY: set = set()
+_LABEL_TRIED: dict = {}
+
+
+def _label_db():
+    conn = _sql3.connect(SCHEDULED_DB, timeout=10)
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS email_labels ("
+        "owner TEXT NOT NULL, account_key TEXT NOT NULL, label TEXT NOT NULL, message_id TEXT NOT NULL, "
+        "PRIMARY KEY (owner, account_key, label, message_id))"
+    )
+    return conn
+
+
+def _decode_mutf7(name: str) -> str:
+    """IMAP modified UTF-7 (RFC 3501 5.1.3) for display."""
+    def _chunk(m):
+        if not m.group(1):
+            return "&"
+        try:
+            b64 = m.group(1).replace(",", "/")
+            return base64.b64decode(b64 + "=" * (-len(b64) % 4)).decode("utf-16-be")
+        except Exception:
+            return m.group(0)
+    return re.sub(r"&([^-]*)-", _chunk, name)
+
+
+def _parse_label_list_line(line) -> tuple[str, str] | None:
+    """LIST line -> (wire name for SELECT, display label), or None."""
+    literal = None
+    if isinstance(line, tuple):
+        line, literal = line[0], line[1].decode("utf-8", errors="replace")
+    text = line.decode("utf-8", errors="replace") if isinstance(line, bytes) else str(line or "")
+    m = re.match(r'\((?P<flags>[^)]*)\)\s+(?:"(?:\\.|[^"\\])*"|NIL)\s+(?P<name>.+?)\s*$', text)
+    if not m or "\\noselect" in m.group("flags").lower():
+        return None
+    name = literal if literal is not None else m.group("name")
+    if literal is None and len(name) >= 2 and name.startswith('"') and name.endswith('"'):
+        name = re.sub(r"\\(.)", r"\1", name[1:-1])
+    if not name.startswith(_LABEL_ROOT) or len(name) == len(_LABEL_ROOT):
+        return None
+    return name, _decode_mutf7(name[len(_LABEL_ROOT):])
+
+
+def _label_message_id(raw_header: bytes) -> str:
+    # Same normalisation as _parse_email_list_record, so the keys match.
+    # str(): raw non-ASCII bytes make the parser return a Header object.
+    return str(email_mod.message_from_bytes(raw_header).get("Message-ID", "") or "").strip()
+
+
+def _sync_labels(conn, owner: str, account_key: str) -> int:
+    """Replace one account's label map. Raises (keeping old data) on any IMAP error."""
+    status, lines = conn.list()
+    if status != "OK" or not lines or lines[0] is None:
+        raise RuntimeError("LIST failed")
+    pairs = set()
+    for wire, label in filter(None, map(_parse_label_list_line, lines)):
+        status, data = conn.select(_q(wire), readonly=True)
+        if status != "OK":
+            raise RuntimeError("SELECT of a label folder failed")
+        count = int(data[0])
+        if not count:
+            continue
+        status, fetched = conn.fetch(f"1:{count}", _LABEL_MID_QUERY)
+        if status != "OK":
+            raise RuntimeError("FETCH in a label folder failed")
+        if sum(isinstance(part, tuple) for part in fetched or []) < count:
+            raise RuntimeError("FETCH in a label folder was incomplete")
+        for part in fetched or []:
+            if isinstance(part, tuple):
+                mid = _label_message_id(part[1])
+                if mid:
+                    pairs.add((label, mid))
+    db = _label_db()
+    try:
+        with db:  # one transaction: readers see the old map or the new one
+            db.execute("DELETE FROM email_labels WHERE owner=? AND account_key=?", (owner, account_key))
+            db.executemany(
+                "INSERT INTO email_labels (owner, account_key, label, message_id) VALUES (?,?,?,?)",
+                [(owner, account_key, label, mid) for label, mid in pairs],
+            )
+    finally:
+        db.close()
+    return len(pairs)
+
+
+def _refresh_labels(owner: str, account_id: str | None):
+    """Start a background sync if the account's map is stale. Never blocks on IMAP."""
+    owner = owner or ""
+    key = (owner, _account_cache_key(account_id, owner))
+    with _LABEL_LOCK:
+        now = time.monotonic()
+        if key in _LABEL_BUSY or (key in _LABEL_TRIED and now - _LABEL_TRIED[key] < _LABEL_TTL):
+            return None
+        _LABEL_BUSY.add(key)
+        _LABEL_TRIED[key] = now
+
+    def _run():
+        conn = None
+        try:
+            # Own connection: the pooled one belongs to the list request.
+            conn = _imap_connect(account_id, owner=owner)
+            _sync_labels(conn, *key)
+        except EmailNotConfiguredError:
+            pass
+        except Exception as e:
+            logger.warning(f"Label sync failed: {e}")
+        finally:
+            if conn:
+                try:
+                    conn.logout()
+                except Exception:
+                    pass
+            with _LABEL_LOCK:
+                _LABEL_BUSY.discard(key)
+
+    worker = threading.Thread(target=_run, name="email-label-sync", daemon=True)
+    worker.start()
+    return worker
+
+
+def _attach_labels(emails: list[dict], owner: str, account_id: str | None) -> bool:
+    """Add `labels` to each mail. True while a sync runs, so the UI can reload once."""
+    _refresh_labels(owner, account_id)
+    with _LABEL_LOCK:
+        syncing = (owner or "", _account_cache_key(account_id, owner)) in _LABEL_BUSY
+    mids = list({(e.get("message_id") or "").strip() for e in emails or []} - {""})
+    if not mids:
+        return syncing
+    by_mid: dict[str, list[str]] = {}
+    try:
+        db = _label_db()
+        try:
+            rows = db.execute(
+                "SELECT message_id, label FROM email_labels WHERE owner=? AND account_key=? "
+                f"AND message_id IN ({','.join('?' * len(mids))}) ORDER BY label",
+                [owner or "", _account_cache_key(account_id, owner), *mids],
+            ).fetchall()
+        finally:
+            db.close()
+    except Exception as e:
+        logger.debug(f"label attach skipped: {e}")
+        return syncing
+    for mid, label in rows:
+        by_mid.setdefault(mid, []).append(label)
+    for e in emails:
+        labels = by_mid.get((e.get("message_id") or "").strip())
+        if labels:
+            e["labels"] = labels
+    return syncing
+
+
+def _label_uids(conn, label: str, owner: str, account_id: str | None) -> list[bytes]:
+    """UIDs (ascending) in the currently selected folder that carry `label`."""
+    db = _label_db()
+    try:
+        wanted = {r[0] for r in db.execute(
+            "SELECT message_id FROM email_labels WHERE owner=? AND account_key=? AND label=?",
+            (owner or "", _account_cache_key(account_id, owner), label),
+        )}
+    finally:
+        db.close()
+    if not wanted:
+        return []
+    # ponytail: reads every Message-ID of the folder per uncached page;
+    # match against email_message_index if large folders get slow.
+    status, data = _imap_uid_search(conn, "ALL")
+    if status != "OK":
+        raise RuntimeError("SEARCH failed")
+    if not data or not data[0]:
+        return []  # "1:*" on an empty folder is an error on some servers
+    status, data = _imap_uid_fetch(conn, "1:*", _LABEL_MID_QUERY)
+    if status != "OK":
+        raise RuntimeError("FETCH of Message-IDs failed")
+    uids = {
+        _uid_from_fetch_meta(meta)
+        for meta, header in _group_uid_fetch_records(data)
+        if header and _label_message_id(header) in wanted
+    }
+    return [u.encode() for u in sorted((u for u in uids if u), key=int)]
 
 
 def _email_index_rows(owner: str, account_id: str | None, folder: str, uids: list[str]) -> dict[str, dict]:
@@ -2411,6 +2602,14 @@ def setup_email_routes():
                 from datetime import datetime as _dt, timedelta as _td
                 _before = (_dt.utcnow() - _td(days=30)).strftime("%d-%b-%Y")
                 status, data = _imap_uid_search(conn, f'(UNANSWERED BEFORE "{_before}"{from_clause})')
+            elif filter_ and filter_.startswith("label:"):
+                # Label names are case-sensitive: no lowercasing here.
+                uids = _label_uids(conn, filter_[len("label:"):], owner, account_id)
+                if from_clause and uids:
+                    st_f, data_f = _imap_uid_search(conn, f"({from_clause.strip()})")
+                    matching = set(data_f[0].split()) if st_f == "OK" and data_f and data_f[0] else set()
+                    uids = [u for u in uids if u in matching]
+                status, data = "OK", [b" ".join(uids)]
             elif filter_ and filter_.startswith("tag:"):
                 # Tag-based filter — resolve UIDs from email_tags first, then
                 # ask IMAP for those messages by Message-ID. `tag:spam` reads
@@ -2780,6 +2979,8 @@ def setup_email_routes():
             except Exception as _summary_err:
                 logger.debug(f"Bulk summary attach skipped: {_summary_err}")
 
+            labels_syncing = _attach_labels(emails, owner, account_id)
+
             return {
                 "emails": emails,
                 "total": total,
@@ -2788,6 +2989,7 @@ def setup_email_routes():
                 "sync": {
                     "source": "imap",
                     "indexed": len(cached_rows) if uid_list else 0,
+                    "labels_syncing": labels_syncing,
                     "updated_at": datetime.utcnow().isoformat() + "Z",
                 },
             }
@@ -2901,6 +3103,7 @@ def setup_email_routes():
             )
             if indexed_total:
                 _hide_unlinked_calendar_tags(indexed_emails)
+                labels_syncing = _attach_labels(indexed_emails, owner, account_id)
                 return {
                     "emails": indexed_emails,
                     "total": indexed_total,
@@ -2911,6 +3114,7 @@ def setup_email_routes():
                         "indexed": indexed_total,
                         "updated_at": indexed_at,
                         "cached_only": True,
+                        "labels_syncing": labels_syncing,
                     },
                 }
             return {
@@ -2977,6 +3181,7 @@ def setup_email_routes():
                 sync_meta = dict(payload.get("sync") or {})
                 sync_meta["source"] = "cache_stale" if _list_stale_get(ck) is not None else "index"
                 sync_meta["stale"] = True
+                sync_meta["labels_syncing"] = _attach_labels(payload["emails"], owner, account_id)
                 payload["sync"] = sync_meta
                 _schedule_list_refresh(
                     (folder, limit, offset, filter, account_id, from_addr,
@@ -3563,6 +3768,7 @@ def setup_email_routes():
         indexed_response = None
         try:
             indexed_emails, indexed_total, indexed_at = _email_index_search(owner, account_id, folder, q, limit, global_search=global_search)
+            _attach_labels(indexed_emails, owner, account_id)
             indexed_response = {
                 "emails": indexed_emails,
                 "total": indexed_total,
@@ -3681,6 +3887,7 @@ def setup_email_routes():
                 with _LIST_CACHE_LOCK:
                     if index_generation == _LIST_CACHE_GENERATION[0]:
                         _email_index_upsert(owner, account_id, effective_folder, fetched_emails)
+                _attach_labels(emails, owner, account_id)
 
                 return {
                     "emails": emails,

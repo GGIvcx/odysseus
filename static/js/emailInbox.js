@@ -66,6 +66,14 @@ function _openEmailTagFilter(tag) {
   }, 0);
 }
 
+function _openEmailLabelFilter(label) {
+  if (!label) return;
+  try { openEmailLibrary(); } catch (_) {}
+  setTimeout(() => {
+    document.dispatchEvent(new CustomEvent('odysseus:email-filter-tag', { detail: { label } }));
+  }, 0);
+}
+
 function _emailTagPillHtml(tag, em) {
   const normalized = String(tag || '').trim().toLowerCase().replace(/_/g, '-');
   if (!normalized) return '';
@@ -79,9 +87,18 @@ function _emailTagPillHtml(tag, em) {
   return `<button type="button" class="email-tag email-tag-${_esc(normalized)} email-tag-clickable" data-email-filter-tag="${_esc(normalized)}" title="Show ${_esc(normalized)} emails">${_esc(normalized)}</button>`;
 }
 
+// Local patch: Proton labels. Names keep their case and may contain quotes,
+// so they travel in their own data attribute and never become a CSS class.
+function _emailLabelPillHtml(label) {
+  const text = _esc(label);
+  const attr = text.replace(/"/g, '&quot;');
+  return `<button type="button" class="email-tag email-tag-clickable" style="text-transform:none" data-email-filter-label="${attr}" title="Show emails labelled ${attr}">${text}</button>`;
+}
+
 function _emailTagGroupHtml(tags, em) {
   const visible = (Array.isArray(tags) ? tags : [])
     .map(t => _emailTagPillHtml(t, em))
+    .concat((_showEmailTags && em?.labels || []).map(_emailLabelPillHtml))
     .filter(Boolean);
   if (!visible.length) return '';
   if (visible.length === 1) return `<span class="email-tags">${visible[0]}</span>`;
@@ -479,11 +496,9 @@ export function sortedFolders(folders) {
   const others = [];
   for (const f of folders) {
     const role = roleOf(f);
-    if (role) {
-      if (!found.has(role)) found.set(role, f);
-    } else {
-      others.push(f);
-    }
+    // Second match for a role (e.g. both "Archive" and "All Mail") stays visible.
+    if (role && !found.has(role)) found.set(role, f);
+    else others.push(f);
   }
   return { priority: roleOrder.map(role => found.get(role)).filter(Boolean), others };
 }
@@ -662,6 +677,13 @@ function _createEmailItem(em) {
       ev.preventDefault();
       ev.stopPropagation();
       _openEmailTagFilter(btn.dataset.emailFilterTag);
+    });
+  });
+  item.querySelectorAll('[data-email-filter-label]').forEach(btn => {
+    btn.addEventListener('click', (ev) => {
+      ev.preventDefault();
+      ev.stopPropagation();
+      _openEmailLabelFilter(btn.dataset.emailFilterLabel);
     });
   });
   item.querySelectorAll('[data-email-tags-more]').forEach(btn => {

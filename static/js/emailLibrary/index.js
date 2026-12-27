@@ -219,8 +219,16 @@ function _applyTagFilterFromPill(tag) {
   });
 }
 
+function _applyLabelFilter(label) {
+  if (!label) return;
+  const value = `label:${label}`;
+  if (state._libFilter === value) _clearActiveEmailFilterPill(value);
+  else _addSearchPill({ type: 'filter', value: `filter:${value}`, label });
+}
+
 document.addEventListener('odysseus:email-filter-tag', (e) => {
-  _applyTagFilterFromPill(e.detail?.tag);
+  if (e.detail?.label) _applyLabelFilter(e.detail.label);
+  else _applyTagFilterFromPill(e.detail?.tag);
 });
 
 function _emailTagPillHtml(tag, em) {
@@ -236,9 +244,18 @@ function _emailTagPillHtml(tag, em) {
   return `<button type="button" class="email-tag email-tag-${_esc(normalized)} email-tag-clickable" data-email-filter-tag="${_esc(normalized)}" title="Show ${_esc(normalized)} emails">${_esc(normalized)}</button>`;
 }
 
+// Local patch: Proton labels. Names keep their case and may contain quotes,
+// so they travel in their own data attribute and never become a CSS class.
+function _emailLabelPillHtml(label) {
+  const text = _esc(label);
+  const attr = text.replace(/"/g, '&quot;');
+  return `<button type="button" class="email-tag email-tag-clickable" style="text-transform:none" data-email-filter-label="${attr}" title="Show emails labelled ${attr}">${text}</button>`;
+}
+
 function _emailTagGroupHtml(tags, em) {
   const visible = (Array.isArray(tags) ? tags : [])
     .map(t => _emailTagPillHtml(t, em))
+    .concat((em?.labels || []).map(_emailLabelPillHtml))
     .filter(Boolean);
   if (!visible.length) return '';
   // A lone tag is already the most useful compact representation. Never
@@ -287,7 +304,7 @@ export function _clearDoneResponseTagsLocal(em) {
 
 export function _loadedEmailsHaveVisibleTags() {
   return (state._libEmails || []).some(em =>
-    _visibleEmailTagsForRender(em).length > 0 || !!em?.is_spam_verdict
+    _visibleEmailTagsForRender(em).length > 0 || !!em?.labels?.length || !!em?.is_spam_verdict
   );
 }
 
@@ -1475,9 +1492,9 @@ function _rememberedEmailAccountId() {
 const _libListCache = new Map();
 const _LIB_CACHE_MAX = 24;
 const _LIB_INITIAL_PAGE_SIZE = 100;
-const _LIB_SESSION_CACHE_PREFIX = 'odysseus.email.list.';
+const _LIB_SESSION_CACHE_PREFIX = 'odysseus.email.list.s3.';
 const _LIB_SESSION_CACHE_TTL_MS = 10 * 60 * 1000;
-const _LIB_PERSIST_CACHE_PREFIX = 'odysseus.email.list.v2.';
+const _LIB_PERSIST_CACHE_PREFIX = 'odysseus.email.list.v3.';
 const _LIB_PERSIST_CACHE_TTL_MS = 6 * 60 * 60 * 1000;
 const _LIB_PERSIST_CACHE_MAX = 12;
 const _LIB_LAST_ACCOUNT_KEY = 'odysseus.email.lastAccountId';
@@ -3192,14 +3209,14 @@ export function _renderAccountsStrip() {
       if ((state._libAccountId || null) === nextAccountId) return;
       // Tag filters belong to the current mailbox account. Keeping one while
       // switching accounts can show an empty or misleading result set.
-      if (String(state._libFilter || '').startsWith('tag:')) {
+      if (/^(tag|label):/.test(String(state._libFilter || ''))) {
         state._libFilter = 'all';
         const filterEl = document.getElementById('email-lib-filter');
         if (filterEl) filterEl.value = 'all';
       }
       state._libSearchPills = (state._libSearchPills || []).filter((pill) => {
         const value = String(pill?.value || pill?.text || '');
-        return pill?.type !== 'filter' || !value.includes('tag:');
+        return pill?.type !== 'filter' || !/(tag|label):/.test(value);
       });
       state._libAccountId = nextAccountId;
       state._libViewInlineImages = _readEmailInlineImagesPreference(nextAccountId);
@@ -3520,6 +3537,7 @@ export async function _loadFolders({ resetMissing = false, live = false } = {}) 
     if (seq !== _libFolderSeq || accountAtStart !== (state._libAccountId || '')) return;
     const sel = document.getElementById('email-lib-folder');
     if (!sel || !data.folders) return;
+    if (live && data.error) return; // keep the cached list if the server fails
     state._libFolders = data.folders;
     const resolvedFolder = _resolveEmailFolderAlias(state._libFolder);
     if (resolvedFolder !== state._libFolder && data.folders.includes(resolvedFolder)) {
@@ -3586,6 +3604,8 @@ export async function _loadFolders({ resetMissing = false, live = false } = {}) 
     sel.appendChild(schedOpt);
 	    sel.value = state._libFolder;
 	    _renderFolderPicker();
+	    // The cached answer may be a hardcoded INBOX/Sent/Archive stub.
+	    if (!live) _loadFolders({ resetMissing, live: true });
 	  } catch (e) {}
 	}
 
@@ -3845,6 +3865,7 @@ function _localSearchFilter(query) {
 // remove individually. Backspace on empty input also pops the last one.
 function _emailFilterLabelFor(value) {
   const v = String(value || '');
+  if (v.startsWith('label:')) return v.slice('label:'.length);
   if (v === 'has-attachments') return 'Attachments';
   const sel = document.getElementById('email-lib-filter');
   const opt = sel?.querySelector?.(`option[value="${CSS.escape(v)}"]`);
@@ -4004,6 +4025,8 @@ function _applyFilterPillSideEffect(pill) {
   }
   if (sel) {
     const v = pill.value.replace(/^filter:/, '');
+    // Labels have no static <option>; without one the value would become ''.
+    if (v.startsWith('label:') && !Array.from(sel.options).some(o => o.value === v)) sel.add(new Option(pill.label, v));
     if (sel.value !== v) { sel.value = v; sel.dispatchEvent(new Event('change')); }
   }
 }
@@ -4970,6 +4993,12 @@ export async function _loadEmails({ force = false, useCache = true, skipFastPath
     });
     if (_isStale) _scheduleStaleEmailRefetch();
     else _clearStaleEmailRefetch();
+    if (sync.labels_syncing && !cacheSource) {
+      // Labels are still being fetched: reload once they should be there.
+      setTimeout(() => {
+        if (seq === _libLoadSeq && document.getElementById('email-lib-grid')) _loadEmails({ force: true });
+      }, 3000);
+    }
     if (cacheable && !cacheSource) {
       _libCachePut(ck, { emails: state._libEmails.slice(), total: state._libTotal, sync });
     }
@@ -5009,7 +5038,7 @@ export async function _loadEmails({ force = false, useCache = true, skipFastPath
         const ctrl = new AbortController();
         const timer = setTimeout(() => ctrl.abort(), 450);
         try {
-          const fastRes = await fetch(`${API_BASE}/api/email/list?folder=${encodeURIComponent(folderAtStart)}${accountQS}&limit=${_LIB_INITIAL_PAGE_SIZE}&offset=${offsetAtStart}&filter=${filterAtStart}${attQS}&cached_only=1`, {
+          const fastRes = await fetch(`${API_BASE}/api/email/list?folder=${encodeURIComponent(folderAtStart)}${accountQS}&limit=${_LIB_INITIAL_PAGE_SIZE}&offset=${offsetAtStart}&filter=${encodeURIComponent(filterAtStart)}${attQS}&cached_only=1`, {
             signal: ctrl.signal,
           });
           const fastData = await fastRes.json().catch(() => null);
@@ -5037,7 +5066,7 @@ export async function _loadEmails({ force = false, useCache = true, skipFastPath
       // visible rows instead of trusting the durable index. `&_=...` remains
       // as a browser/proxy cache-buster.
       const buster = force ? `&refresh=1&_=${Date.now()}` : '';
-      const res = await fetch(`${API_BASE}/api/email/list?folder=${encodeURIComponent(folderAtStart)}${accountQS}&limit=${_LIB_INITIAL_PAGE_SIZE}&offset=${offsetAtStart}&filter=${filterAtStart}${attQS}${dateQS}${buster}`);
+      const res = await fetch(`${API_BASE}/api/email/list?folder=${encodeURIComponent(folderAtStart)}${accountQS}&limit=${_LIB_INITIAL_PAGE_SIZE}&offset=${offsetAtStart}&filter=${encodeURIComponent(filterAtStart)}${attQS}${dateQS}${buster}`);
       const data = await res.json();
       if (seq !== _libLoadSeq || accountAtStart !== (state._libAccountId || '')) return;
       if (data.error) throw new Error(data.error);
@@ -5358,9 +5387,10 @@ function _createCard(em) {
   }
 
   const tags = state._libShowTags ? _visibleEmailTagsForRender(em) : [];
-  if (state._libShowTags && (tags.length || em.is_spam_verdict)) {
+  const labelCount = state._libShowTags ? (em.labels?.length || 0) : 0;
+  if (state._libShowTags && (tags.length || labelCount || em.is_spam_verdict)) {
     const tagWrap = document.createElement('span');
-    tagWrap.className = 'email-tags email-card-tags' + (tags.length > 2 ? ' email-tags-collapsed' : '');
+    tagWrap.className = 'email-tags email-card-tags' + (tags.length + labelCount > 2 ? ' email-tags-collapsed' : '');
     tagWrap.innerHTML = _emailTagGroupHtml(tags, em);
     if (em.is_spam_verdict) {
       tagWrap.insertAdjacentHTML('beforeend', '<span class="email-tag email-tag-spam">spam</span>');
@@ -5377,7 +5407,8 @@ function _createCard(em) {
       const calBtn = ev.target.closest('[data-calendar-event-uid]');
       const tagBtn = ev.target.closest('[data-email-filter-tag]');
       const moreBtn = ev.target.closest('[data-email-tags-more]');
-      if (!calBtn && !tagBtn && !moreBtn) return;
+      const labelBtn = ev.target.closest('[data-email-filter-label]');
+      if (!calBtn && !tagBtn && !moreBtn && !labelBtn) return;
       ev.preventDefault();
       ev.stopPropagation();
       if (moreBtn) {
@@ -5394,7 +5425,8 @@ function _createCard(em) {
           moreBtn.style.display = '';
           requestAnimationFrame(() => _fitEmailCardTags(titleRow));
         }
-      } else if (calBtn) _openCalendarEventFromEmail(calBtn.dataset.calendarEventUid);
+      } else if (labelBtn) _applyLabelFilter(labelBtn.dataset.emailFilterLabel);
+      else if (calBtn) _openCalendarEventFromEmail(calBtn.dataset.calendarEventUid);
       else _applyTagFilterFromPill(tagBtn.dataset.emailFilterTag);
     });
     titleRow.appendChild(tagWrap);
